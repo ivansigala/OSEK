@@ -1,0 +1,6 @@
+[submodule "__repo__/manifests"]
+	path = __repo__/manifests
+	url = https://github.com/nxp-mcuxpresso/mcuxsdk-manifests.git
+[submodule "__repo__/mcuxsdk"]
+	path = __repo__/mcuxsdk
+	url = https://github.com/nxp-mcuxpresso/mcuxsdk-core.git
