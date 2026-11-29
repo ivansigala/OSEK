@@ -14,12 +14,14 @@ static OSEK_Task_t * volatile g_actual_task_sp = NULL;
 OSEK_Task_t * volatile g_next_task_sp = NULL;
 
 static OSEK_Task_t *g_head_task_sp = NULL; 
-static uint32_t g_main_link_register = 0;
-static uint32_t g_main_stack_pointer = 0;
+/* Only referenced from inline assembly: "used" keeps them in optimized builds */
+static uint32_t g_main_link_register __attribute__((used)) = 0;
+static uint32_t g_main_stack_pointer __attribute__((used)) = 0;
 
 /* Static memory pools to avoid malloc */
 static OSEK_Task_t g_task_tcb_pool[MAX_TASKS];
-static uint32_t    g_task_stack_pool[MAX_TASKS][STACK_SIZE];
+/* The ARM procedure call standard needs the stack pointer on an 8-byte boundary */
+static uint32_t    g_task_stack_pool[MAX_TASKS][STACK_SIZE] __attribute__((aligned(8)));
 static uint8_t     g_task_count = 0;
 
 /*******************************************************************************
@@ -37,17 +39,17 @@ __attribute__((naked)) void OSEK_ReturnToMain(void) {
 }
 
 void OSEK_Init(uint32_t tick_rate_hz) {
+    /* r0 holds tick_rate_hz, so the copy goes through r2/r3 and both are
+     * declared as clobbered */
     __asm volatile (
-        "mov r0, sp\n"
-        "ldr r1, =g_main_stack_pointer\n"
-        "str r0, [r1]\n"
-        "mov r0, lr\n"
-        "ldr r1, =g_main_link_register\n"
-        "str r0, [r1]\n"
+        "mov r2, sp\n"
+        "ldr r3, =g_main_stack_pointer\n"
+        "str r2, [r3]\n"
+        "mov r2, lr\n"
+        "ldr r3, =g_main_link_register\n"
+        "str r2, [r3]\n"
+        : : : "r2", "r3", "memory"
     );
-
-    g_main_link_register = g_main_link_register; 
-    g_main_stack_pointer = g_main_stack_pointer; 
 
     OSEK_InitSysTick(SystemCoreClock, tick_rate_hz);
     OSEK_Scheduler(); 
