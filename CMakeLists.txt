@@ -20,6 +20,10 @@ mcux_add_source(
     SOURCES button_toggle_led/RTE_Device.h
             cmsis_button_toggle_led.c
             OSEK.c
+            osek_queue.c
+            osek_event.c
+            gpio_driver_mcxn947.c
+            timer_driver_mcxn947.c
 )
 
 mcux_add_include(
