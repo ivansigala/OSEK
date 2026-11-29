@@ -1,20 +1,21 @@
-# OSEK-Style Task Kernel for the FRDM-MCXN947
+# OSEK-Style Preemptive Kernel for the FRDM-MCXN947
 
-A small task kernel written from scratch for the NXP FRDM-MCXN947 (ARM Cortex-M33), modelled on the basic tasks of OSEK/VDX: tasks have a priority and a state, and are controlled with `ActivateTask`, `TerminateTask` and `ChainTask`. A demo with three tasks drives the board's RGB LED.
+A small real-time kernel written from scratch for the NXP FRDM-MCXN947 (ARM Cortex-M33), modelled on OSEK/VDX. Tasks have a fixed priority and their own stack, the highest-priority ready task always runs, and the kernel switches context from the SysTick exception. On top of the task services (`ActivateTask`, `TerminateTask`, `ChainTask`) it provides delays, events, resources with a priority ceiling, and message queues.
 
 **Hardware:** NXP FRDM-MCXN947 (ARM Cortex-M33)  
-**Kernel:** `OSEK.c`, `OSEK.h`  
-**Demo:** `cmsis_button_toggle_led.c` (built on the NXP SDK example of the same name)  
+**Kernel:** `OSEK.c`, `osek_event.c`, `osek_queue.c`  
+**Demos:** events and resources (default), software UART to PWM, queue to DAC  
 **Build system:** CMake, MCUXpresso SDK
 
 ---
 
 ## How the Kernel Works
 
-- **Task list.** `OSEK_CreateTask()` allocates an `OSEK_Task_t` (priority, state, entry function) and appends it to a doubly linked list, up to `MAX_TASKS` (10). A task created with auto-start is `READY`; otherwise it is `SUSPENDED`.
-- **Scheduler.** `OSEK_Scheduler()` walks the list and picks the `READY` task with the highest priority (a higher number is a higher priority). If that priority is above the priority of the task that is running, the kernel marks the new task `RUNNING` and calls its function with the ARM `blx` instruction.
-- **One stack, nested calls.** There is no context switch and no stack per task. A task that is started while another one is running executes as a nested call on the same stack, and when it returns the first task continues. A running task is therefore interrupted by a higher-priority task at the moment it activates it, and only then: nothing is scheduled from a timer or an interrupt.
-- **Start and idle.** `OSEK_Init()` stores the stack pointer and the link register of `main()` and calls the scheduler. When the scheduler finds no `READY` task, it restores both and returns to `main()`.
+- **Tasks.** `OSEK_CreateTask()` takes a task control block and a stack from two static pools (`MAX_TASKS` = 10 tasks, `STACK_SIZE` = 512 words each) and appends the task to a linked list. A task created with auto-start is `READY`; otherwise it is `SUSPENDED`.
+- **Scheduler.** `OSEK_Scheduler()` walks the list and picks the ready task with the highest priority (a higher number is a higher priority). It requests a switch when that priority is above the priority of the running task, or when the running task has terminated or is waiting. Tasks of equal priority do not preempt each other.
+- **Context switch.** The switch happens in `SysTick_Handler`. Kernel services called from a task or from an interrupt do not switch themselves: they set the SysTick pending bit, and the handler runs when no other interrupt is active, because SysTick has the lowest interrupt priority. The handler only counts a tick when the timer really expired.
+- **Time.** `OSEK_Init(tick_rate_hz)` configures SysTick. `OSEK_TaskDelay(ticks)` puts the running task in `WAITING` until that number of ticks has passed.
+- **First start.** A new task's stack is prepared with the frame an exception would have left there, so the first switch to it is an ordinary exception return. Its return address is `OSEK_TerminateTask`, so a task function that returns is terminated.
 
 ### Task States
 
@@ -23,100 +24,132 @@ stateDiagram-v2
     [*] --> SUSPENDED: Created<br/>autostart=false
     [*] --> READY: Created<br/>autostart=true
 
-    SUSPENDED --> READY: ActivateTask()
+    SUSPENDED --> READY: ActivateTask()<br/>ChainTask()
     READY --> RUNNING: Scheduler<br/>selects task
-    RUNNING --> READY: ActivateTask()<br/>of another task
+    RUNNING --> READY: Preempted by a<br/>higher-priority task
+    RUNNING --> WAITING: TaskDelay()<br/>WaitEvent()
+    WAITING --> READY: Delay elapsed<br/>SetEvent()
     RUNNING --> SUSPENDED: TerminateTask()<br/>ChainTask()
 ```
 
-### Task Invocation
+### Context Switch
+
+On exception entry the processor has already pushed `r0`–`r3`, `r12`, `lr`, `pc` and `xPSR` on the stack of the running task. The handler adds the remaining registers, stores the stack pointer in the task control block and loads the stack pointer of the next task:
 
 ```c
-// Load the function pointer and jump to it
-__asm volatile (
-    "ldr r3, =g_task_to_run_pf\n"
-    "ldr r3, [r3]\n"
-    "blx r3\n"              // the task returns here
-);
+__attribute__((naked)) void SysTick_Handler(void) {
+    __asm volatile (
+        "push {r3-r11, lr} \n"         // rest of the context of the running task
+        ...
+        "bl OSEK_SysTick_Update \n"    // count the tick, run the scheduler
+        ...
+        "str sp, [r1] \n"              // save the stack pointer in the running task
+        "str r3, [r0] \n"              // the next task becomes the running task
+        "ldr sp, [r3] \n"              // load its stack pointer
+        ...
+        "pop {r3-r11, lr} \n"          // restore its registers
+        "bx lr \n"                     // exception return pops the rest
+    );
+}
 ```
+
+The stack pointer is the first field of `OSEK_Task_t`, so the handler reaches it through the task pointer without an offset.
 
 ---
 
 ## API
 
+### Tasks and time (`OSEK.h`)
+
 | Function | Description |
 |----------|-------------|
-| `OSEK_CreateTask(entry, priority, autostart)` | Creates a task and returns its handle |
-| `OSEK_Init()` | Saves the context of `main()` and runs the scheduler |
-| `OSEK_ActivateTask(task)` | Makes a task `READY` and runs the scheduler |
-| `OSEK_TerminateTask()` | Suspends the running task and runs the scheduler |
-| `OSEK_ChainTask(task)` | Suspends the running task, makes another one `READY` and runs the scheduler |
+| `OSEK_CreateTask(entry, priority, autostart)` | Creates a task and returns its handle, or `NULL` when the pool is full |
+| `OSEK_Init(tick_rate_hz)` | Starts the tick and the scheduler; the highest-priority ready task runs |
+| `OSEK_ActivateTask(task)` | Makes a task `READY`; a suspended task starts from its beginning. Can be called from an interrupt |
+| `OSEK_TerminateTask()` | Ends the running task |
+| `OSEK_ChainTask(task)` | Ends the running task and activates another one |
+| `OSEK_TaskDelay(ticks)` | Blocks the running task for a number of ticks |
+| `OSEK_GetCurrentTask()` | Returns the handle of the running task |
+
+### Events and resources (`osek_event.h`)
+
+| Function | Description |
+|----------|-------------|
+| `OSEK_SetEvent(task, mask)` | Posts event bits to a task and wakes it if it waits for one of them. Can be called from an interrupt |
+| `OSEK_WaitEvent(mask)` | Blocks the running task until one of the bits is set; returns at once if one already is |
+| `OSEK_GetEvent(task, &mask)` | Reads the event bits of a task |
+| `OSEK_ClearEvent(mask)` | Clears event bits of the running task |
+| `OSEK_GetResource(&res)` | Takes a resource and raises the task to the ceiling priority of the resource; returns `OSEK_RESOURCE_OCCUPIED` if it is taken |
+| `OSEK_ReleaseResource(&res)` | Gives the resource back and restores the priority of the task |
+
+### Queues (`osek_queue.h`)
+
+| Function | Description |
+|----------|-------------|
+| `OSEK_Init_Queue(id, capacity, item_size, tasks, n)` | Creates a queue of fixed-size items, with an optional list of tasks that may use it |
+| `OSEK_QueueSend(queue, &item)` | Copies an item in; returns `OSEK_QUEUE_FULL` when there is no room. Can be called from an interrupt |
+| `OSEK_QueueReceive(queue, &item)` | Copies the oldest item out; returns `OSEK_QUEUE_EMPTY` when there is none |
+| `OSEK_QueueCount(queue)`, `OSEK_QueueSpacesAvailable(queue)` | Items stored and free slots |
 
 ```c
-task_a_ptr = OSEK_CreateTask(task_a, 1, true);   // Priority 1, auto-start
-task_b_ptr = OSEK_CreateTask(task_b, 3, false);  // Priority 3, suspended
-task_c_ptr = OSEK_CreateTask(task_c, 5, false);  // Priority 5, suspended
+static void task_idle(void)     { while (1) { __WFI(); } }
 
-OSEK_Init();
+static void task_consumer(void)
+{
+    while (1) {
+        OSEK_WaitEvent(EVT_SENSOR_READY);
+        OSEK_ClearEvent(EVT_SENSOR_READY);
+        /* handle the event */
+    }
+}
+
+int main(void)
+{
+    BOARD_InitHardware();
+
+    OSEK_CreateTask(task_idle, 0, true);                     // always ready
+    task_consumer_ptr = OSEK_CreateTask(task_consumer, 1, true);
+
+    OSEK_Init(1000U);                                        // 1 kHz tick
+    while (1) { }
+}
 ```
+
+An application needs a task that is always ready, such as the idle task above.
 
 ---
 
-## The Demo
+## Demos
 
-| Task | Priority | Start | What it does |
-|------|----------|-------|--------------|
-| **Task A** | 1 (lowest) | Auto-start | Red LED on, activates Task B, terminates |
-| **Task B** | 3 | Suspended | Red LED off, green LED on, chains to Task C |
-| **Task C** | 5 (highest) | Suspended | Green LED off, blue LED on, terminates |
+| Demo | Kernel services | What it does |
+|------|-----------------|--------------|
+| **Events and resources** (default, `cmsis_button_toggle_led.c`) | events, resources, delays | A low-power timer interrupt at 2 Hz posts an event to a consumer task. A producer task updates a shared value every 500 ms. Both tasks take a resource around the shared value. The debug console shows each write and read. |
+| **Software UART to PWM** (`examples/soft_uart_pwm`) | task activation from an interrupt, delays, seven tasks | Three software UART receivers at 9600 baud on P0_30, P0_29 and P0_28. A timer capture detects the start bit and activates a task, which arms a timer match to sample each bit at its centre. The received byte sets the duty cycle of a software PWM on P0_24, P0_25 and P0_26. |
+| **Queue to DAC** (`examples/queue_dac`) | queue between an interrupt and a task, delays | A timer interrupt produces sine samples and sends them to a 10-item queue. A task receives them and writes them to DAC0 (P4_2). A second task changes the sample rate every 2 s (100 Hz, 1000 Hz, 5 Hz) to show a full and an empty queue. |
 
-Because B and C have a higher priority than the task that starts them, each one runs inside the call that activates it:
+The file of the default demo keeps the name of the NXP SDK example the project was created from.
 
-```mermaid
-sequenceDiagram
-    participant Main as main()
-    participant Sched as Scheduler
-    participant TaskA as Task A
-    participant TaskB as Task B
-    participant TaskC as Task C
+Each folder in `examples/` holds the files that differ from the default project: the application, its pin and clock setup and its build lists. To build an example, copy its folder over the project root and build as usual:
 
-    Main->>Sched: OSEK_Init()
-    Sched->>TaskA: call (priority 1, READY)
-    TaskA->>TaskA: red LED on
-    TaskA->>Sched: OSEK_ActivateTask(B)
-    Sched->>TaskB: call (priority 3 > 1)
-    TaskB->>TaskB: red LED off, green LED on
-    TaskB->>Sched: OSEK_ChainTask(C)
-    Sched->>TaskC: call (priority 5 > 3)
-    TaskC->>TaskC: green LED off, blue LED on
-    TaskC->>Sched: OSEK_TerminateTask()
-    Sched-->>TaskC: no higher-priority task
-    TaskC-->>TaskB: returns
-    TaskB-->>TaskA: returns
-    TaskA->>Sched: OSEK_TerminateTask()
-    Sched-->>TaskA: returns
-    TaskA-->>Main: returns
+```bash
+cp -r examples/soft_uart_pwm/. .
 ```
 
-The LED goes red, then green, then blue, and stays blue. The serial console prints which task is running.
+`git restore .` brings the default demo back.
 
 ---
 
 ## Limitations
 
-- **Single shared stack.** Tasks are nested calls on the stack of `main()`; the kernel saves no context per task. The `stack_ptr_pu32` field and the `WAITING` state are reserved and not used yet.
-- **No preemption from interrupts.** Scheduling happens only inside the kernel calls. There is no system tick and no time slicing.
-- **`TerminateTask()` and `ChainTask()` return to the caller** when no higher-priority task is ready, so they have to be the last statement of a task.
-- **The running task is not tracked across nested calls.** When a nested task returns, the kernel still holds it as the running task. In the demo, the final `OSEK_TerminateTask()` of Task A therefore does not change the state of Task A.
-- **Priorities start at 1.** A task with priority 0 is never selected.
-- **Up to 10 tasks, allocated with `malloc()`.**
-- **The button is not used.** The interrupt of the base example only sets a flag.
-
-### Planned Improvements
-- [ ] Preemptive scheduling from the SysTick interrupt
-- [ ] A stack per task with a real context switch
-- [ ] Semaphores and mutexes for task synchronization
-- [ ] Events and interrupt handling for external devices
+- **Fixed pools.** Up to 10 tasks with a stack of 512 words (2 KB) each. Stack overflow is not detected.
+- **No time slicing.** A task runs until it waits, terminates or a task of higher priority becomes ready. Tasks of equal priority do not take turns.
+- **One activation at a time.** Activating a task that is already ready or running is not counted.
+- **Privileged tasks on the main stack pointer.** There is no separation between tasks and kernel.
+- **No floating-point context.** The switch saves the integer registers only, so tasks should not use floating point.
+- **Blocking services are for tasks.** `OSEK_TaskDelay()` and `OSEK_WaitEvent()` must not be called from an interrupt.
+- **Resources and queues do not block.** `OSEK_GetResource()`, `OSEK_QueueSend()` and `OSEK_QueueReceive()` return a status at once and the caller decides what to do.
+- **Queue storage comes from `malloc()`** when the queue is created.
+- **`OSEK_ChainTask()` to the running task itself is not supported.**
 
 ---
 
@@ -124,18 +157,24 @@ The LED goes red, then green, then blue, and stays blue. The serial console prin
 
 ```
 .
-├── OSEK.c                        # Kernel: task list, scheduler, task calls
-├── OSEK.h                        # Kernel types and API
-├── cmsis_button_toggle_led.c     # Demo: three tasks and the RGB LED
-├── button_toggle_led/            # CMSIS driver configuration
-├── frdmmcxn947_cm33_core0/       # Board and device configuration
+├── OSEK.c, OSEK.h                    # Kernel: tasks, scheduler, context switch, delays
+├── osek_event.c, osek_event.h        # Events and resources
+├── osek_queue.c, osek_queue.h        # Message queues
+├── gpio_driver_mcxn947.c, .h         # GPIO driver
+├── timer_driver_mcxn947.c, .h        # Low-power timer driver
+├── cmsis_button_toggle_led.c         # Default demo: events and resources
+├── examples/
+│   ├── soft_uart_pwm/                # Software UART to PWM
+│   └── queue_dac/                    # Queue to DAC (with its DAC driver)
+├── button_toggle_led/                # CMSIS driver configuration
+├── frdmmcxn947_cm33_core0/           # Board, pin and clock configuration
 ├── CMakeLists.txt, CMakePresets.json, prj.conf, Kconfig
-└── __repo__/                     # Links to the MCUXpresso SDK versions used
+└── __repo__/                         # Links to the MCUXpresso SDK versions used
 ```
 
 ## Building
 
-The project was created with the **MCUXpresso extension for VS Code** (ARM GCC 14.2, CMake) against **MCUXpresso SDK 26.03**. Open the folder with the extension and select an installed SDK for the FRDM-MCXN947. `__repo__/` records the SDK manifest and core revisions the project was built with.
+The project was created with the **MCUXpresso extension for VS Code** (ARM GCC 14.2, CMake) against **MCUXpresso SDK 26.03**. Open the folder with the extension and select an installed SDK for the FRDM-MCXN947. The `debug` and `release` presets both build. `__repo__/` records the SDK manifest and core revisions the project was built with.
 
 ---
 
@@ -148,7 +187,7 @@ The project was created with the **MCUXpresso extension for VS Code** (ARM GCC 1
 
 ## License
 
-The kernel (`OSEK.c`, `OSEK.h`) is released under the MIT License, see `LICENSE`. The demo application and the board files come from the NXP MCUXpresso SDK and keep their BSD-3-Clause notices.
+The kernel and the drivers written for it are released under the MIT License, see `LICENSE`. The files that come from the NXP MCUXpresso SDK (board files and the base of the demo applications) keep their BSD-3-Clause notices.
 
 ## Author
 
